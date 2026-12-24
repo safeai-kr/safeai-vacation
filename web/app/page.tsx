@@ -10,6 +10,7 @@ import OperationHistoryManagement from './components/OperationHistoryManagement'
 import PaginatedList from './components/PaginatedList';
 import RewardLeaveManagement from './components/RewardLeaveManagement';
 import { isDemoMode, requireCompanyAccess } from './lib/auth';
+import { adminRegistrationLabel } from './lib/admin-leave-registration-policy';
 import { fetchAdminOperationRecords, fetchLeaveDashboard, LeaveDuration, LeaveRequest, LeaveStatus, LeaveUsageKind } from './lib/leave-store';
 
 type Tab = DashboardTab;
@@ -33,6 +34,10 @@ const POSITION_COPY = { EMPLOYEE: '직원', TEAM_LEAD: '팀장', REPRESENTATIVE:
 
 function formatDays(value: number) {
   return Number.isInteger(value) ? String(value) : value.toFixed(1);
+}
+
+function AdminRegistrationBadge({ request }: { request: LeaveRequest }) {
+  return <span className={`leave-kind-badge ${request.registrationPurpose === 'NEXT_YEAR_ADVANCE' ? 'next-year-advance-badge' : 'admin-registration-badge'}`}>{adminRegistrationLabel(request)}</span>;
 }
 
 function formatDate(value: string) {
@@ -136,6 +141,7 @@ export default async function LeaveDashboardPage({ searchParams }: { searchParam
             <article className="summary-card primary-summary">
               <span>잔여 정기 연차</span>
               <strong>{myBalance ? formatDays(myBalance.annualNetRemainingDays) : '—'}<small>일</small></strong>
+              {myBalance && myBalance.annualPriorYearAdvanceAppliedDays > 0 && <p className="field-help">전년도 선사용 {formatDays(myBalance.annualPriorYearAdvanceAppliedDays)}일 반영</p>}
             </article>
             <article className="summary-card">
               <span>잔여 포상휴가</span>
@@ -176,7 +182,7 @@ export default async function LeaveDashboardPage({ searchParams }: { searchParam
                     <tr key={balance.email}>
                       <td><strong>{balance.name}</strong><span>{POSITION_COPY[balance.position]}</span></td>
                       <td>{balance.teamName || '-'}</td>
-                      <td>{formatDays(balance.annualGrantedDays)}일</td>
+                      <td>{formatDays(balance.annualGrantedDays)}일{balance.annualPriorYearAdvanceAppliedDays > 0 && <span className="cell-subtext">전년도 선사용 {formatDays(balance.annualPriorYearAdvanceAppliedDays)}일 반영</span>}</td>
                       <td>{formatDays(balance.annualUsedDays)}일</td>
                       <td>{balance.annualPendingDays + balance.rewardPendingDays > 0 ? `${formatDays(balance.annualPendingDays + balance.rewardPendingDays)}일` : '-'}</td>
                       <td>{formatDays(balance.annualNetRemainingDays)}일</td>
@@ -208,7 +214,7 @@ export default async function LeaveDashboardPage({ searchParams }: { searchParam
                       <td>{formatPeriod(request.startDate, request.endDate)} · {formatDays(request.days)}일</td>
                       <td><span className={`leave-kind-badge leave-kind-${request.leaveUsageKind.toLowerCase()}`}>{USAGE_KIND_COPY[request.leaveUsageKind]}</span></td>
                       <td>{DURATION_COPY[request.duration]}</td>
-                      <td><span className={`status-badge ${STATUS_COPY[request.status].className}`}>{STATUS_COPY[request.status].label}</span>{request.registrationType === 'ADMIN' && <> <span className="leave-kind-badge admin-registration-badge">관리자 등록</span></>}</td>
+                      <td><span className={`status-badge ${STATUS_COPY[request.status].className}`}>{STATUS_COPY[request.status].label}</span>{request.registrationType === 'ADMIN' && <> <AdminRegistrationBadge request={request} /></>}</td>
                     </tr>
                   ))}
                 </tbody>
@@ -242,7 +248,7 @@ export default async function LeaveDashboardPage({ searchParams }: { searchParam
                     <div>
                       <strong>{formatPeriod(request.startDate, request.endDate)}</strong>
                       <span><span className={`leave-kind-badge leave-kind-${request.leaveUsageKind.toLowerCase()}`}>{USAGE_KIND_COPY[request.leaveUsageKind]}</span> · {DURATION_COPY[request.duration]} · {formatDays(request.days)}일</span>
-                      {request.registrationType === 'ADMIN' && <span><span className="leave-kind-badge admin-registration-badge">관리자 등록</span> · {request.registeredByName || request.registeredBy}</span>}
+                      {request.registrationType === 'ADMIN' && <span><AdminRegistrationBadge request={request} /> · {request.registeredByName || request.registeredBy}</span>}
                     </div>
                     <span className={`status-badge ${STATUS_COPY[request.status].className}`}>{STATUS_COPY[request.status].label}</span>
                   </div>
@@ -250,6 +256,7 @@ export default async function LeaveDashboardPage({ searchParams }: { searchParam
                     <div className="request-notes">
                       <p><b>{request.registrationType === 'ADMIN' ? '등록 사유' : '상세 사유'}</b>{request.reason}</p>
                       {request.registrationType === 'ADMIN' && <p><b>등록 직후</b>정기 잔액 {formatDays(request.balanceAfterRegistration ?? 0)}일</p>}
+                      {request.registrationPurpose === 'NEXT_YEAR_ADVANCE' && <p><b>선사용 내역</b>{request.advanceTargetYear}년 연차 {formatDays(request.nextYearAdvanceDays ?? 0)}일{request.days > (request.nextYearAdvanceDays ?? 0) && ` · 올해분 ${formatDays(request.days - (request.nextYearAdvanceDays ?? 0))}일`}</p>}
                       {request.status === 'CANCELLED' && !request.cancellationBalanceRestored && (
                         <p><b>취소 처리</b>사용량과 잔여 휴가는 유지됨</p>
                       )}
@@ -305,12 +312,13 @@ export default async function LeaveDashboardPage({ searchParams }: { searchParam
                 {adminRegisteredRequests.map(request => (
                   <article className="approval-row" key={request.requestId}>
                     <div className="approval-info">
-                      <div className="approval-user"><strong>{request.applicantName}</strong><span className="leave-kind-badge admin-registration-badge">관리자 등록</span><span className={`status-badge ${STATUS_COPY[request.status].className}`}>{STATUS_COPY[request.status].label}</span></div>
+                      <div className="approval-user"><strong>{request.applicantName}</strong><AdminRegistrationBadge request={request} /><span className={`status-badge ${STATUS_COPY[request.status].className}`}>{STATUS_COPY[request.status].label}</span></div>
                       <dl>
                         <div><dt>사용 기간</dt><dd>{formatPeriod(request.startDate, request.endDate)}</dd></div>
                         <div><dt>사용 일수</dt><dd>{DURATION_COPY[request.duration]} · {formatDays(request.days)}일</dd></div>
                         <div><dt>등록자</dt><dd>{request.registeredByName || request.registeredBy} · {formatTimestampDate(request.createdAt)}</dd></div>
                         <div><dt>등록 직후</dt><dd>정기 잔액 {formatDays(request.balanceAfterRegistration ?? 0)}일</dd></div>
+                        {request.registrationPurpose === 'NEXT_YEAR_ADVANCE' && <div><dt>선사용 내역</dt><dd>{request.advanceTargetYear}년 연차 {formatDays(request.nextYearAdvanceDays ?? 0)}일{request.days > (request.nextYearAdvanceDays ?? 0) && ` · 올해분 ${formatDays(request.days - (request.nextYearAdvanceDays ?? 0))}일`}</dd></div>}
                         <div><dt>등록 사유</dt><dd>{request.reason}</dd></div>
                       </dl>
                     </div>
@@ -337,7 +345,7 @@ export default async function LeaveDashboardPage({ searchParams }: { searchParam
                       <dl>
                         <div><dt>기간</dt><dd>{formatPeriod(request.startDate, request.endDate)}</dd></div>
                         <div><dt>구분</dt><dd><span className={`leave-kind-badge leave-kind-${request.leaveUsageKind.toLowerCase()}`}>{USAGE_KIND_COPY[request.leaveUsageKind]}</span> · {DURATION_COPY[request.duration]} · {formatDays(request.days)}일</dd></div>
-                        {request.registrationType === 'ADMIN' && <div><dt>등록 방식</dt><dd><span className="leave-kind-badge admin-registration-badge">관리자 등록</span> · {request.registeredByName || request.registeredBy}</dd></div>}
+                        {request.registrationType === 'ADMIN' && <div><dt>등록 방식</dt><dd><AdminRegistrationBadge request={request} /> · {request.registeredByName || request.registeredBy}</dd></div>}
                         <div><dt>취소 처리</dt><dd>{request.status === 'PENDING' ? '승인 대기 예약 해제' : request.cancelBalanceWillRestore ? '잔여 휴가 복구' : '사용량 유지 · 신청 상태만 취소'}</dd></div>
                         <div><dt>상세 사유</dt><dd>{request.reason || '-'}</dd></div>
                       </dl>

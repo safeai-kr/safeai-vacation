@@ -1,5 +1,7 @@
 import type { LeaveDuration } from './leave-store';
 
+export type AdminLeaveRegistrationPurpose = 'GENERAL' | 'NEXT_YEAR_ADVANCE';
+
 export interface AdminLeaveRegistrationInput {
   employeeEmail: string;
   duration: LeaveDuration;
@@ -7,11 +9,14 @@ export interface AdminLeaveRegistrationInput {
   endDate: string;
   reason: string;
   registrationKey: string;
+  registrationPurpose?: AdminLeaveRegistrationPurpose;
+  advanceTargetYear?: number;
 }
 
 export type ValidatedAdminLeaveRegistration = AdminLeaveRegistrationInput & {
   workDates: string[];
   days: number;
+  registrationPurpose: AdminLeaveRegistrationPurpose;
 };
 
 function validDate(value: string) {
@@ -29,10 +34,22 @@ export function validateAdminLeaveRegistration(body: Record<string, unknown>):
   const endDate = String(body.endDate ?? '');
   const reason = String(body.reason ?? '').trim();
   const registrationKey = String(body.registrationKey ?? '');
+  const registrationPurpose = body.registrationPurpose ?? 'GENERAL';
+  if (registrationPurpose !== 'GENERAL' && registrationPurpose !== 'NEXT_YEAR_ADVANCE') {
+    return { ok: false, error: '등록 구분을 확인해 주세요.' };
+  }
   if (!/^[^\s@]+@[^\s@]+$/.test(employeeEmail)) return { ok: false, error: '대상 직원을 선택해 주세요.' };
   if (!['FULL_DAY', 'AM_HALF', 'PM_HALF'].includes(duration)) return { ok: false, error: '사용 단위를 확인해 주세요.' };
   if (!validDate(startDate) || !validDate(endDate) || startDate > endDate) {
     return { ok: false, error: '사용 기간을 확인해 주세요.' };
+  }
+  let advanceTargetYear: number | undefined;
+  if (registrationPurpose === 'NEXT_YEAR_ADVANCE') {
+    advanceTargetYear = body.advanceTargetYear === undefined ? Number(startDate.slice(0, 4)) + 1 : Number(body.advanceTargetYear);
+    if (startDate.slice(0, 4) !== endDate.slice(0, 4) || !Number.isInteger(advanceTargetYear)
+      || advanceTargetYear !== Number(startDate.slice(0, 4)) + 1) {
+      return { ok: false, error: '내년도 선사용은 같은 연도의 사용일과 그 다음 연도의 연차만 지정할 수 있습니다.' };
+    }
   }
   if (duration !== 'FULL_DAY' && startDate !== endDate) return { ok: false, error: '반차는 하루만 선택할 수 있습니다.' };
   if (!reason || reason.length > 500) return { ok: false, error: '관리자 등록 사유를 500자 이내로 입력해 주세요.' };
@@ -50,6 +67,45 @@ export function validateAdminLeaveRegistration(body: Record<string, unknown>):
   if (!workDates.length) return { ok: false, error: '주말에는 휴가를 등록할 수 없습니다.' };
   return {
     ok: true,
-    input: { employeeEmail, duration, startDate, endDate, reason, registrationKey, workDates, days: duration === 'FULL_DAY' ? workDates.length : 0.5 },
+    input: { employeeEmail, duration, startDate, endDate, reason, registrationKey, registrationPurpose,
+      ...(advanceTargetYear === undefined ? {} : { advanceTargetYear }),
+      workDates, days: duration === 'FULL_DAY' ? workDates.length : 0.5 },
   };
+}
+
+export function calculateNextYearAdvanceDays(balanceBefore: number, usedDays: number) {
+  return Math.max(usedDays - Math.max(balanceBefore, 0), 0);
+}
+
+export function adminRegistrationLabel(input: { registrationPurpose?: AdminLeaveRegistrationPurpose; advanceTargetYear?: number }) {
+  return input.registrationPurpose === 'NEXT_YEAR_ADVANCE'
+    ? `${input.advanceTargetYear}년 연차 선사용`
+    : '관리자 등록';
+}
+
+export interface NextYearAdvanceLedgerEntry {
+  effectiveDate: string;
+  days: number;
+  entryType?: string;
+  registrationPurpose?: string;
+  requestId?: string;
+  advanceTargetYear?: number;
+  nextYearAdvanceDays?: number;
+}
+
+// This is an attribution of the debt already in the balance, never a second debit.
+export function calculatePriorYearAdvanceAppliedDays(entries: NextYearAdvanceLedgerEntry[], grantDate: string) {
+  const previous = entries.filter(entry => entry.effectiveDate < grantDate);
+  const debt = Math.max(-previous.reduce((sum, entry) => sum + entry.days, 0), 0);
+  const targetYear = Number(grantDate.slice(0, 4));
+  const registeredAdvance = previous.filter(entry => entry.entryType === 'USE'
+    && entry.registrationPurpose === 'NEXT_YEAR_ADVANCE' && entry.advanceTargetYear === targetYear)
+    .reduce((sum, entry) => {
+      const restored = entry.requestId
+        ? previous.filter(restore => restore.entryType === 'RESTORE' && restore.requestId === entry.requestId)
+          .reduce((days, restore) => days + Math.max(restore.days, 0), 0)
+        : 0;
+      return sum + Math.max((entry.nextYearAdvanceDays ?? 0) - restored, 0);
+    }, 0);
+  return Math.min(debt, registeredAdvance);
 }

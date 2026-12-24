@@ -3,7 +3,14 @@ import 'server-only';
 import crypto from 'crypto';
 import { FieldValue, Timestamp } from '@google-cloud/firestore';
 import { isDemoMode } from './auth';
-import { validateAdminLeaveRegistration, type AdminLeaveRegistrationInput } from './admin-leave-registration-policy';
+import {
+  calculateNextYearAdvanceDays,
+  calculatePriorYearAdvanceAppliedDays,
+  validateAdminLeaveRegistration,
+  type AdminLeaveRegistrationInput,
+  type AdminLeaveRegistrationPurpose,
+  type ValidatedAdminLeaveRegistration,
+} from './admin-leave-registration-policy';
 import { adminErrorDiagnostic, DomainError as Error } from './api-error';
 import { resolveApprovalRoute, type ApprovalRouteError } from './approval-routing-policy';
 import { diagnoseFirebaseConnection, firestore, type FirebaseConnectionDiagnostic } from './firebase-admin';
@@ -73,6 +80,7 @@ export interface EmployeeBalance extends Employee {
   annualPendingDays: number;
   annualRemainingDays: number;
   annualNetRemainingDays: number;
+  annualPriorYearAdvanceAppliedDays: number;
   annualAdvanceUsedDays: number;
   annualAdvancePendingDays: number;
   annualAdvanceAvailableDays: number;
@@ -122,6 +130,9 @@ export interface LeaveRequest {
   registeredByName?: string;
   balanceAfterRegistration?: number;
   balanceEffectiveDate?: string;
+  registrationPurpose?: AdminLeaveRegistrationPurpose;
+  advanceTargetYear?: number;
+  nextYearAdvanceDays?: number;
 }
 
 export interface LeaveDashboard {
@@ -249,6 +260,9 @@ export interface OperationHistoryItem {
   balanceRestored: boolean;
   registrationReason?: string;
   balanceAfterRegistration?: number;
+  registrationPurpose?: AdminLeaveRegistrationPurpose;
+  advanceTargetYear?: number;
+  nextYearAdvanceDays?: number;
   createdAt: string;
 }
 
@@ -511,6 +525,11 @@ function parseRequest(id: string, data: FirebaseFirestore.DocumentData): LeaveRe
     registeredByName: String(data.registeredByName ?? ''),
     balanceAfterRegistration: data.balanceAfterRegistration === undefined ? undefined : numberValue(data.balanceAfterRegistration),
     balanceEffectiveDate: String(data.balanceEffectiveDate ?? ''),
+    registrationPurpose: data.registrationType === 'ADMIN'
+      ? data.registrationPurpose === 'NEXT_YEAR_ADVANCE' ? 'NEXT_YEAR_ADVANCE' : 'GENERAL'
+      : undefined,
+    advanceTargetYear: data.registrationPurpose === 'NEXT_YEAR_ADVANCE' ? numberValue(data.advanceTargetYear) : undefined,
+    nextYearAdvanceDays: data.registrationPurpose === 'NEXT_YEAR_ADVANCE' ? numberValue(data.nextYearAdvanceDays) : undefined,
   };
 }
 
@@ -625,7 +644,7 @@ async function syncAnnualGrants(employeeEmail: string) {
     const existingIds = new Set(ledgerSnapshot.docs.map(doc => doc.id));
     const simulatedEntries = ledgerSnapshot.docs
       .filter(doc => doc.data().source === 'ANNUAL')
-      .map(doc => ({ effectiveDate: String(doc.data().effectiveDate ?? ''), days: numberValue(doc.data().days) }));
+      .map(doc => ({ ...doc.data(), effectiveDate: String(doc.data().effectiveDate ?? ''), days: numberValue(doc.data().days) }));
 
     for (const event of events) {
       if (event.resetsPreviousBalance) {
@@ -669,6 +688,9 @@ async function syncAnnualGrants(employeeEmail: string) {
           idempotencyKey: event.key,
           createdAt: FieldValue.serverTimestamp(),
           createdBy: 'SYSTEM',
+          ...(event.resetsPreviousBalance
+            ? { priorYearAdvanceAppliedDays: calculatePriorYearAdvanceAppliedDays(simulatedEntries, event.effectiveDate) }
+            : {}),
         });
         simulatedEntries.push({ effectiveDate: event.effectiveDate, days: event.days });
       }
@@ -818,7 +840,7 @@ function demoDashboard(viewerEmail: string): LeaveDashboard {
     { id: 'strategy-planning', name: '전략기획팀', managerEmail: 'strategy.lead@safeai.kr', active: true },
     { id: 'management-support', name: '경영지원팀', managerEmail: 'support.lead@safeai.kr', active: true },
   ];
-  const base: Omit<EmployeeBalance, 'teamName' | 'effectiveApproverEmail' | 'effectiveApproverName' | 'annualAdvanceUsedDays' | 'annualAdvancePendingDays' | 'annualAdvanceAvailableDays' | 'annualFutureGrantDays' | 'annualRequestableDays' | 'annualNetRemainingDays'>[] = [
+  const base: Omit<EmployeeBalance, 'teamName' | 'effectiveApproverEmail' | 'effectiveApproverName' | 'annualAdvanceUsedDays' | 'annualAdvancePendingDays' | 'annualAdvanceAvailableDays' | 'annualFutureGrantDays' | 'annualRequestableDays' | 'annualNetRemainingDays' | 'annualPriorYearAdvanceAppliedDays'>[] = [
     { email: 'ceo@safeai.kr', name: '김대표', hireDate: '2022-01-03', teamId: '', position: 'REPRESENTATIVE', permission: 'ADMIN', slackUserId: 'UCEO001', active: true, employmentStatus: 'ACTIVE', profileStatus: 'COMPLETE', openingAnnualUsedDays: 0, annualGrantedDays: 17, annualUsedDays: 5, annualPendingDays: 0, annualRemainingDays: 12, rewardGrantedDays: 2, rewardUsedDays: 1, rewardPendingDays: 0, rewardRemainingDays: 1 },
     { email: 'platform.lead@safeai.kr', name: '박팀장', hireDate: '2024-02-01', teamId: 'platform', position: 'TEAM_LEAD', permission: 'GENERAL', slackUserId: 'UPL001', active: true, employmentStatus: 'ACTIVE', profileStatus: 'COMPLETE', openingAnnualUsedDays: 2, annualGrantedDays: 15, annualUsedDays: 7, annualPendingDays: 1, annualRemainingDays: 7, rewardGrantedDays: 1, rewardUsedDays: 0, rewardPendingDays: 0, rewardRemainingDays: 1 },
     { email: 'member@safeai.kr', name: '정직원', hireDate: addMonths(kstToday(), -8), teamId: 'platform', position: 'EMPLOYEE', permission: 'GENERAL', slackUserId: 'UMEMBER01', active: true, employmentStatus: 'ACTIVE', profileStatus: 'COMPLETE', openingAnnualUsedDays: 0, annualGrantedDays: 8, annualUsedDays: 7.5, annualPendingDays: 0, annualRemainingDays: 0.5, rewardGrantedDays: 1, rewardUsedDays: 0.5, rewardPendingDays: 0, rewardRemainingDays: 0.5 },
@@ -858,6 +880,7 @@ function demoDashboard(viewerEmail: string): LeaveDashboard {
       annualPendingDays,
       annualRemainingDays: annualAvailability.accruedRemainingDays,
       annualNetRemainingDays: ledgerBalanceDays - annualPendingDays,
+      annualPriorYearAdvanceAppliedDays: 0,
       annualAdvanceUsedDays: annualAvailability.advanceUsedDays,
       annualAdvancePendingDays: annualAvailability.advancePendingDays,
       annualAdvanceAvailableDays: annualAvailability.advanceAvailableDays,
@@ -1009,6 +1032,9 @@ function demoHistoryItem(
     balanceRestored,
     registrationReason: request.registrationType === 'ADMIN' ? request.reason : undefined,
     balanceAfterRegistration: request.balanceAfterRegistration,
+    registrationPurpose: request.registrationPurpose,
+    advanceTargetYear: request.advanceTargetYear,
+    nextYearAdvanceDays: request.nextYearAdvanceDays,
     createdAt: new Date().toISOString(),
   };
 }
@@ -1166,6 +1192,9 @@ export async function fetchLeaveDashboard(viewerEmail: string): Promise<LeaveDas
         annualPendingDays,
         annualRemainingDays: annualAvailability.accruedRemainingDays,
         annualNetRemainingDays: annualBalance - annualPendingDays,
+        annualPriorYearAdvanceAppliedDays: currentPeriodLedger
+          .filter(entry => ['AUTO_FIRST_YEAR_GRANT', 'AUTO_SENIORITY_GRANT'].includes(entry.entryType))
+          .reduce((sum, entry) => sum + numberValue(entry.priorYearAdvanceAppliedDays), 0),
         annualAdvanceUsedDays: annualAvailability.advanceUsedDays,
         annualAdvancePendingDays: annualAvailability.advancePendingDays,
         annualAdvanceAvailableDays: annualAvailability.advanceAvailableDays,
@@ -1840,7 +1869,9 @@ function validatedAdminRegistration(input: AdminLeaveRegistrationInput) {
 function checkAdminRegistrationRetry(request: LeaveRequest, actor: string, input: AdminLeaveRegistrationInput) {
   if (request.registrationType !== 'ADMIN' || request.registeredBy !== actor
     || request.applicantEmail !== input.employeeEmail || request.duration !== input.duration
-    || request.startDate !== input.startDate || request.endDate !== input.endDate || request.reason !== input.reason) {
+    || request.startDate !== input.startDate || request.endDate !== input.endDate || request.reason !== input.reason
+    || (request.registrationPurpose ?? 'GENERAL') !== (input.registrationPurpose ?? 'GENERAL')
+    || (input.registrationPurpose === 'NEXT_YEAR_ADVANCE' && request.advanceTargetYear !== input.advanceTargetYear)) {
     throw new Error('동일한 등록 정보로 다른 내용이 제출되었습니다. 화면을 새로고침해 주세요.');
   }
   return {
@@ -1849,6 +1880,19 @@ function checkAdminRegistrationRetry(request: LeaveRequest, actor: string, input
     balanceAfterRegistration: request.balanceAfterRegistration ?? 0,
     alreadyRegistered: true,
   };
+}
+
+function adminRegistrationMetadata(input: ValidatedAdminLeaveRegistration, balanceBefore: number, registeredOn: string) {
+  if (input.registrationPurpose !== 'NEXT_YEAR_ADVANCE') return { registrationPurpose: 'GENERAL' as const };
+  const year = Number(registeredOn.slice(0, 4));
+  if (Number(input.startDate.slice(0, 4)) !== year || input.advanceTargetYear !== year + 1) {
+    throw new Error('내년도 연차 선사용은 올해 사용일에 대해서만 등록할 수 있습니다. 연도가 변경됐다면 화면을 새로고침해 주세요.');
+  }
+  const nextYearAdvanceDays = calculateNextYearAdvanceDays(balanceBefore, input.days);
+  if (nextYearAdvanceDays <= 0) {
+    throw new Error('올해 정기 연차 잔액으로 사용할 수 있습니다. 일반 사용 등록을 선택해 주세요.');
+  }
+  return { registrationPurpose: 'NEXT_YEAR_ADVANCE' as const, advanceTargetYear: input.advanceTargetYear!, nextYearAdvanceDays };
 }
 
 export function registerDemoAdminLeave(actorEmail: string, rawInput: AdminLeaveRegistrationInput) {
@@ -1870,7 +1914,10 @@ export function registerDemoAdminLeave(actorEmail: string, rawInput: AdminLeaveR
   }
   const actorName = demoEmployeeProfile(actor)?.name ?? actor;
   const now = new Date().toISOString();
-  const balanceAfterRegistration = (state.annualLedgerBalances[input.employeeEmail] ?? 0) - input.days;
+  const balanceBeforeRegistration = state.annualLedgerBalances[input.employeeEmail] ?? 0;
+  const balanceEffectiveDate = kstToday();
+  const registrationMetadata = adminRegistrationMetadata(input, balanceBeforeRegistration, balanceEffectiveDate);
+  const balanceAfterRegistration = balanceBeforeRegistration - input.days;
   const request: LeaveRequest = {
     requestId,
     applicantEmail: input.employeeEmail,
@@ -1897,10 +1944,11 @@ export function registerDemoAdminLeave(actorEmail: string, rawInput: AdminLeaveR
     canCancel: false,
     cancelBalanceWillRestore: false,
     registrationType: 'ADMIN',
+    ...registrationMetadata,
     registeredBy: actor,
     registeredByName: actorName,
     balanceAfterRegistration,
-    balanceEffectiveDate: kstToday(),
+    balanceEffectiveDate,
   };
   state.annualLedgerBalances[input.employeeEmail] = balanceAfterRegistration;
   state.requests.unshift(request);
@@ -1945,6 +1993,7 @@ export async function registerAdminLeave(actorEmail: string, rawInput: AdminLeav
     const actorName = String(actorDoc.data()?.name ?? actor);
     // Historical use is booked against today's balance; its actual date stays on the request.
     const balanceEffectiveDate = kstToday();
+    const registrationMetadata = adminRegistrationMetadata(input, balanceBeforeRegistration, balanceEffectiveDate);
     const requestData = {
       applicantEmail: input.employeeEmail,
       applicantName: String(employeeDoc.data()?.name ?? input.employeeEmail),
@@ -1963,6 +2012,7 @@ export async function registerAdminLeave(actorEmail: string, rawInput: AdminLeav
       advanceUsedDaysAtDecision: Math.max(-balanceAfterRegistration, 0),
       reason: input.reason,
       registrationType: 'ADMIN',
+      ...registrationMetadata,
       registeredBy: actor,
       registeredByName: actorName,
       balanceAfterRegistration,
@@ -1982,6 +2032,7 @@ export async function registerAdminLeave(actorEmail: string, rawInput: AdminLeav
       effectiveDate: balanceEffectiveDate,
       usageDate: input.workDates[0],
       registrationType: 'ADMIN',
+      ...registrationMetadata,
       requestId,
       rewardGrantId: '',
       reason: input.reason,
@@ -1996,6 +2047,7 @@ export async function registerAdminLeave(actorEmail: string, rawInput: AdminLeav
     transaction.create(db.collection('audit_logs').doc(ledgerId(`ADMIN_REGISTER:${requestId}`)), {
       actorEmail: actor,
       action: 'ADMIN_REGISTER_LEAVE',
+      ...registrationMetadata,
       targetType: 'LEAVE_REQUEST',
       targetId: requestId,
       requestId,
@@ -2499,6 +2551,11 @@ export async function cancelLeaveRequest(requestId: string, actorEmail: string) 
       targetId: requestId,
       before: { status: current.status },
       after: { status: 'CANCELLED', balanceRestored: balanceWillRestore },
+      ...(current.registrationPurpose === 'NEXT_YEAR_ADVANCE' ? {
+        registrationPurpose: current.registrationPurpose,
+        advanceTargetYear: current.advanceTargetYear,
+        nextYearAdvanceDays: current.nextYearAdvanceDays,
+      } : {}),
       leaveUsageKind: current.leaveUsageKind,
       regularDays: current.regularDays,
       advanceDays: current.advanceDays,
@@ -2568,6 +2625,9 @@ export async function fetchAdminOperationRecords(
       balanceRestored: data.after?.balanceRestored === true,
       registrationReason: action === 'ADMIN_REGISTER_LEAVE' ? String(data.reason ?? request?.reason ?? '') : undefined,
       balanceAfterRegistration: data.balanceAfterRegistration === undefined ? undefined : numberValue(data.balanceAfterRegistration),
+      registrationPurpose: data.registrationPurpose === 'NEXT_YEAR_ADVANCE' ? 'NEXT_YEAR_ADVANCE' as const : undefined,
+      advanceTargetYear: data.registrationPurpose === 'NEXT_YEAR_ADVANCE' ? numberValue(data.advanceTargetYear) : undefined,
+      nextYearAdvanceDays: data.registrationPurpose === 'NEXT_YEAR_ADVANCE' ? numberValue(data.nextYearAdvanceDays) : undefined,
       createdAt: dateValue(data.createdAt),
     }];
   });

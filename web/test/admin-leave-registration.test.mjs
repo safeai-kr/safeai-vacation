@@ -25,10 +25,11 @@ function input(extra = {}) {
 }
 
 // Load the real store with only infrastructure replaced. No Firebase or Slack calls.
-function storeWithDatabase() {
+function storeWithDatabase({ demo = true } = {}) {
   const rows = new Map();
   class FakeTimestamp {
-    toDate() { return new Date(); }
+    constructor(value = new Date()) { this.value = value; }
+    toDate() { return this.value; }
   }
   const fieldValue = { serverTimestamp: () => new FakeTimestamp(), increment: value => ({ increment: value }) };
   const docSnapshot = ref => ({ id: ref.id, ref, exists: rows.has(ref.path), data: () => rows.get(ref.path) });
@@ -84,7 +85,7 @@ function storeWithDatabase() {
   const mocks = {
     'server-only': {},
     '@google-cloud/firestore': { FieldValue: fieldValue, Timestamp: FakeTimestamp },
-    './auth': { isDemoMode: () => true },
+    './auth': { isDemoMode: () => demo },
     './api-error': apiError,
     './firebase-admin': { firestore: () => db },
     './approval-routing-policy': { resolveApprovalRoute: () => ({ ok: true, approver: { email: admin, name: '김대표' } }) },
@@ -194,4 +195,136 @@ test('데모에서도 등록·음수 잔액·본인 신청·관리자 이력을 
   assert.equal(history.history[0].action, 'ADMIN_REGISTER_LEAVE');
   assert.throws(() => store.registerDemoAdminLeave(teamLead, input()), /관리자만/);
   delete globalThis.__leaveDemoState;
+});
+
+async function withClock(run) {
+  const OriginalDate = Date;
+  let instant = '2026-11-19T03:00:00.000Z';
+  globalThis.Date = class extends OriginalDate {
+    constructor(...args) { super(...(args.length ? args : [instant])); }
+    static now() { return OriginalDate.parse(instant); }
+  };
+  try { await run(value => { instant = value; }); }
+  finally { globalThis.Date = OriginalDate; }
+}
+
+function nextYearInput(extra = {}) {
+  return input({ startDate: '2026-11-19', endDate: '2026-11-19', registrationPurpose: 'NEXT_YEAR_ADVANCE', advanceTargetYear: 2027, ...extra });
+}
+
+test('내년도 선사용은 원장에 한 번만 차감하고 신청·감사 기록에 대상 연도를 남긴다', () => withClock(async () => {
+  const { store, entries } = storeWithDatabase();
+  const value = nextYearInput();
+  const first = await store.registerAdminLeave(admin, value);
+  await store.registerAdminLeave(admin, value);
+  assert.equal(first.balanceAfterRegistration, -1);
+  assert.equal(entries('leave_ledger').length, 1);
+  for (const name of ['leave_requests', 'leave_ledger', 'audit_logs']) {
+    assert.equal(entries(name)[0].registrationPurpose, 'NEXT_YEAR_ADVANCE');
+    assert.equal(entries(name)[0].advanceTargetYear, 2027);
+    assert.equal(entries(name)[0].nextYearAdvanceDays, 1);
+  }
+  await assert.rejects(store.registerAdminLeave(admin, { ...value, registrationPurpose: 'GENERAL' }), /다른 내용/);
+}));
+
+test('올해 잔여 0.5일에서 1일 등록 시 내년도 선사용은 부족한 0.5일만 기록한다', () => withClock(async () => {
+  const { store, rows, entries } = storeWithDatabase();
+  rows.set('leave_ledger/accrued-half', { employeeEmail: employee, source: 'ANNUAL', entryType: 'AUTO_MONTHLY_GRANT', days: 0.5, effectiveDate: kstToday() });
+  const result = await store.registerAdminLeave(admin, nextYearInput());
+  assert.equal(result.balanceAfterRegistration, -0.5);
+  assert.equal(entries('leave_requests')[0].nextYearAdvanceDays, 0.5);
+  assert.equal(entries('leave_ledger').find(row => row.entryType === 'USE').days, -1);
+}));
+
+test('일반 직원·팀장은 내년도 선사용도 등록할 수 없고 올해분으로 충분하면 일반 등록을 안내한다', () => withClock(async () => {
+  const { store, rows, entries } = storeWithDatabase();
+  await assert.rejects(store.registerAdminLeave(employee, nextYearInput()), /관리 권한/);
+  await assert.rejects(store.registerAdminLeave(teamLead, nextYearInput()), /관리 권한/);
+  rows.set('leave_ledger/accrued-one', { employeeEmail: employee, source: 'ANNUAL', entryType: 'AUTO_MONTHLY_GRANT', days: 1, effectiveDate: kstToday() });
+  await assert.rejects(store.registerAdminLeave(admin, nextYearInput()), /일반 사용 등록/);
+  assert.equal(entries('leave_requests').length, 0);
+  assert.equal(entries('leave_ledger').length, 1);
+}));
+
+test('올해 외 사용일·잘못된 대상 연도·연도를 넘기는 사용 기간은 선사용으로 등록할 수 없다', () => withClock(async () => {
+  const { store } = storeWithDatabase();
+  assert.equal(registrationPolicy.validateAdminLeaveRegistration(nextYearInput({ advanceTargetYear: 2028 })).ok, false);
+  assert.equal(registrationPolicy.validateAdminLeaveRegistration(nextYearInput({ startDate: '2026-12-31', endDate: '2027-01-01' })).ok, false);
+  await assert.rejects(store.registerAdminLeave(admin, nextYearInput({ startDate: '2027-01-04', endDate: '2027-01-04', advanceTargetYear: 2028 })), /올해 사용일/);
+}));
+
+test('내년도 선사용을 복구 취소하면 그 기록을 내년 반영 일수에 다시 포함하지 않는다', () => withClock(async () => {
+  const { store, entries } = storeWithDatabase();
+  const value = nextYearInput({ startDate: '2026-11-20', endDate: '2026-11-20' });
+  const { requestId } = await store.registerAdminLeave(admin, value);
+  const result = await store.cancelLeaveRequest(requestId, admin);
+  assert.equal(result.balanceRestored, true);
+  assert.equal(entries('leave_ledger').reduce((sum, row) => sum + row.days, 0), 0);
+  assert.equal(registrationPolicy.calculatePriorYearAdvanceAppliedDays(entries('leave_ledger'), '2027-01-01'), 0);
+}));
+
+for (const [hireDate, nextGrant] of [['2025-01-01', 15], ['2024-01-01', 16]]) {
+  test(`실제 부여 로직에서 내년 ${nextGrant}일 부여 시 선사용 1일을 한 번만 상계한다`, () => withClock(async setClock => {
+    const { store, rows, entries } = storeWithDatabase({ demo: false });
+    rows.get(`employees/${employee}`).hireDate = hireDate;
+    const balance = async () => {
+      const dashboard = await store.fetchLeaveDashboard(admin);
+      assert.equal(dashboard.connected, true);
+      return dashboard.balances.find(row => row.email === employee);
+    };
+    assert.equal((await balance()).annualNetRemainingDays, 15);
+    rows.set('leave_ledger/already-used-15', { employeeEmail: employee, source: 'ANNUAL', entryType: 'USE', days: -15, effectiveDate: '2026-11-18' });
+    const value = nextYearInput();
+    await store.registerAdminLeave(admin, value);
+    assert.equal((await balance()).annualNetRemainingDays, -1);
+    setClock('2027-01-01T03:00:00.000Z');
+    const nextYear = await balance();
+    assert.equal(nextYear.annualGrantedDays, nextGrant);
+    assert.equal(nextYear.annualNetRemainingDays, nextGrant - 1);
+    assert.equal(nextYear.annualPriorYearAdvanceAppliedDays, 1);
+    assert.equal((await store.registerAdminLeave(admin, value)).alreadyRegistered, true);
+    assert.equal((await balance()).annualNetRemainingDays, nextGrant - 1);
+    assert.equal(entries('leave_ledger').filter(row => row.requestId && row.entryType === 'USE').length, 1);
+    assert.equal(entries('leave_ledger').filter(row => row.employeeEmail === employee && row.entryType === 'AUTO_SENIORITY_GRANT' && row.effectiveDate === '2027-01-01').length, 1);
+    setClock('2028-01-01T03:00:00.000Z');
+    assert.equal((await balance()).annualNetRemainingDays, nextGrant + 1);
+    assert.equal((await balance()).annualPriorYearAdvanceAppliedDays, 0);
+  }));
+}
+
+test('기존 관리자 등록 3건은 수정·재분류·재차감하지 않고 새 선사용 건만 구분한다', () => withClock(async setClock => {
+  const { store, rows } = storeWithDatabase({ demo: false });
+  rows.get(`employees/${employee}`).hireDate = '2024-01-01';
+  await store.fetchLeaveDashboard(admin);
+  rows.set('leave_ledger/already-used-15', { employeeEmail: employee, source: 'ANNUAL', entryType: 'USE', days: -15, effectiveDate: '2026-10-01' });
+  const original = new Map();
+  for (let index = 0; index < 3; index++) {
+    const id = `legacy-${index}`;
+    rows.set(`leave_requests/${id}`, { applicantEmail: employee, applicantName: '기존 직원', registrationType: 'ADMIN', registeredBy: admin, source: 'ANNUAL', duration: 'FULL_DAY', startDate: `2026-11-0${index + 2}`, endDate: `2026-11-0${index + 2}`, workDates: [`2026-11-0${index + 2}`], days: 1, status: 'APPROVED' });
+    rows.set(`leave_ledger/${id}`, { employeeEmail: employee, source: 'ANNUAL', entryType: 'USE', days: -1, effectiveDate: `2026-11-0${index + 2}`, requestId: id });
+    rows.set(`audit_logs/${id}`, { requestId: id, action: 'ADMIN_REGISTER_LEAVE', actorEmail: admin, balanceAfterRegistration: -index - 1 });
+    for (const name of ['leave_requests', 'leave_ledger', 'audit_logs']) original.set(`${name}/${id}`, JSON.stringify(rows.get(`${name}/${id}`)));
+  }
+  await store.registerAdminLeave(admin, nextYearInput());
+  const current = await store.fetchLeaveDashboard(admin);
+  assert.equal(current.balances.find(row => row.email === employee).annualNetRemainingDays, -4);
+  assert.equal(current.requests.filter(row => row.registrationPurpose === 'NEXT_YEAR_ADVANCE').length, 1);
+  for (const request of current.requests.filter(row => row.requestId.startsWith('legacy-'))) {
+    assert.equal(registrationPolicy.adminRegistrationLabel(request), '관리자 등록');
+    assert.equal(request.advanceTargetYear, undefined);
+  }
+  setClock('2027-01-01T03:00:00.000Z');
+  const nextYear = await store.fetchLeaveDashboard(admin);
+  const result = nextYear.balances.find(row => row.email === employee);
+  assert.equal(result.annualNetRemainingDays, 12); // 16 - old 3 - new 1
+  assert.equal(result.annualPriorYearAdvanceAppliedDays, 1); // only the explicitly marked new registration
+  for (const [path, value] of original) assert.equal(JSON.stringify(rows.get(path)), value, path);
+}));
+
+test('등록한 선사용이 중간 발생분으로 이미 상계됐으면 내년 반영 일수를 과대 표시하지 않는다', () => {
+  const rows = [
+    { effectiveDate: '2026-11-19', entryType: 'USE', days: -2, requestId: 'advance', registrationPurpose: 'NEXT_YEAR_ADVANCE', advanceTargetYear: 2027, nextYearAdvanceDays: 2 },
+    { effectiveDate: '2026-12-01', entryType: 'AUTO_MONTHLY_GRANT', days: 1 },
+  ];
+  assert.equal(registrationPolicy.calculatePriorYearAdvanceAppliedDays(rows, '2027-01-01'), 1);
 });
