@@ -1886,7 +1886,7 @@ function adminRegistrationMetadata(input: ValidatedAdminLeaveRegistration, balan
   if (input.registrationPurpose !== 'NEXT_YEAR_ADVANCE') return { registrationPurpose: 'GENERAL' as const };
   const year = Number(registeredOn.slice(0, 4));
   if (Number(input.startDate.slice(0, 4)) !== year || input.advanceTargetYear !== year + 1) {
-    throw new Error('내년도 연차 선사용은 올해 사용일에 대해서만 등록할 수 있습니다. 연도가 변경됐다면 화면을 새로고침해 주세요.');
+    throw new Error('차년도 연차 선사용은 올해 사용일에 대해서만 등록할 수 있습니다. 연도가 변경됐다면 화면을 새로고침해 주세요.');
   }
   const nextYearAdvanceDays = calculateNextYearAdvanceDays(balanceBefore, input.days);
   if (nextYearAdvanceDays <= 0) {

@@ -48,7 +48,7 @@ export function validateAdminLeaveRegistration(body: Record<string, unknown>):
     advanceTargetYear = body.advanceTargetYear === undefined ? Number(startDate.slice(0, 4)) + 1 : Number(body.advanceTargetYear);
     if (startDate.slice(0, 4) !== endDate.slice(0, 4) || !Number.isInteger(advanceTargetYear)
       || advanceTargetYear !== Number(startDate.slice(0, 4)) + 1) {
-      return { ok: false, error: '내년도 선사용은 같은 연도의 사용일과 그 다음 연도의 연차만 지정할 수 있습니다.' };
+      return { ok: false, error: '차년도 선사용은 같은 연도의 사용일과 그 다음 연도의 연차만 지정할 수 있습니다.' };
     }
   }
   if (duration !== 'FULL_DAY' && startDate !== endDate) return { ok: false, error: '반차는 하루만 선택할 수 있습니다.' };

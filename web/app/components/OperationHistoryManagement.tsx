@@ -105,7 +105,7 @@ export default function OperationHistoryManagement({ records }: { records: Admin
               {records.history.length === 0 ? <tr><td className="table-empty" colSpan={8}>처리 이력이 없습니다.</td></tr> : paginatedHistory.items.map(item => (
                 <tr key={item.id}>
                   <td>{formatKstDateTime(item.createdAt)}</td>
-                  <td><span className={`status-badge ${item.action === 'REJECT_REQUEST' ? 'status-rejected' : item.action.includes('CANCEL') ? 'status-cancelled' : 'status-approved'}`}>{item.action === 'ADMIN_REGISTER_LEAVE' && item.registrationPurpose === 'NEXT_YEAR_ADVANCE' ? '내년도 선사용 등록' : ACTION_LABELS[item.action]}</span></td>
+                  <td><span className={`status-badge ${item.action === 'REJECT_REQUEST' ? 'status-rejected' : item.action.includes('CANCEL') ? 'status-cancelled' : 'status-approved'}`}>{item.action === 'ADMIN_REGISTER_LEAVE' && item.registrationPurpose === 'NEXT_YEAR_ADVANCE' ? '차년도 선사용 등록' : ACTION_LABELS[item.action]}</span></td>
                   <td><strong>{item.applicantName || '삭제된 직원'}</strong></td>
                   <td>{formatPeriod(item.startDate, item.endDate)}</td>
                   <td><span className={`leave-kind-badge leave-kind-${item.leaveUsageKind.toLowerCase()}`}>{USAGE_KIND_LABELS[item.leaveUsageKind]}</span> · {formatDays(item.days)}일{item.registrationPurpose === 'NEXT_YEAR_ADVANCE' && <span className="cell-subtext"><span className="leave-kind-badge next-year-advance-badge">{adminRegistrationLabel(item)}</span></span>}</td>
